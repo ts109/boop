@@ -157,3 +157,29 @@ def test_second_order_correction_stops_at_box_instead_of_being_discarded():
     numpy.testing.assert_allclose(result.x, [.599, .351], atol=1e-8)
     assert result.diagnostics.procedure == ['byrd-omojukun-soc']
     assert result.diagnostics.violation[0] < .01
+
+
+def test_projected_gradient_diagnostic_uses_iteration_start():
+    """Measure constrained stationarity, rather than the nonzero raw gradient."""
+    x, y = sympy.symbols('x y')
+    solver = create_compiled_solver(
+        NonlinearProgram(x=(x, y), f=x**2+2*y**2, g=(x+y-1,)),
+        SolverOptions(sqp_iterations=8, cg_iterations=4))
+    result = solver([.5, .5], diagnostics=True)
+    values = result.diagnostics.projected_gradient_norm
+    assert len(values) == 8
+    assert values[0] == pytest.approx(numpy.sqrt(.5))
+    assert values[-1] < 1e-7
+    numpy.testing.assert_allclose(solver([.5, .5]), result.x)
+
+
+def test_projected_gradient_diagnostic_at_active_bound():
+    """A bound optimum has zero working-face gradient despite nonzero df/dx."""
+    x = sympy.symbols('x')
+    solver = create_compiled_solver(
+        NonlinearProgram(x=(x,), f=(x-2)**2, lb=(0,), ub=(1,)),
+        SolverOptions(sqp_iterations=8))
+    result = solver([0.], diagnostics=True)
+    assert result.diagnostics.projected_gradient_norm[0] == pytest.approx(4.)
+    assert result.diagnostics.projected_gradient_norm[-1] == pytest.approx(0.)
+    assert result.x == pytest.approx([1.])

@@ -119,6 +119,7 @@ static PyObject *diagnostics_procedure(PyBoopDiagnostics *self, void *closure) {
 
 DOUBLE_GETTER(diagnostics_objective, objective)
 DOUBLE_GETTER(diagnostics_violation, violation)
+DOUBLE_GETTER(diagnostics_projected_gradient_norm, projected_gradient_norm)
 DOUBLE_GETTER(diagnostics_trust_radius, trust_radius)
 DOUBLE_GETTER(diagnostics_normal_step_norm, normal_step_norm)
 DOUBLE_GETTER(diagnostics_tangential_step_norm, tangential_step_norm)
@@ -140,6 +141,8 @@ static PyGetSetDef diagnostics_getset[] = {
      NULL},
     {"violation", (getter)diagnostics_violation, NULL,
      "Equality violation history.", NULL},
+    {"projected_gradient_norm", (getter)diagnostics_projected_gradient_norm, NULL,
+     "Starting-point projected objective-gradient L2 norms on the working face; not full KKT.", NULL},
     {"trust_radius", (getter)diagnostics_trust_radius, NULL,
      "Trust-radius history.", NULL},
     {"normal_step_norm", (getter)diagnostics_normal_step_norm, NULL,

@@ -469,6 +469,12 @@ BoopStatus boop_solve(BoopWorkspace *work, const double *initial,
     status = linearize(work, &current);
     if (status)
       return status;
+    if (diag) {
+      /* Starting-point stationarity on the current working face, not full KKT. */
+      double projected[BOOP_N];
+      project(work, &current, current.gradient, projected);
+      diag->projected_gradient_norm[iteration] = norm(BOOP_N, projected);
+    }
     double restoration_multipliers[BOOP_N];
     normal_step(work, &current, work->x, step.normal, restoration_multipliers);
     double normal_length = norm(BOOP_N, step.normal);

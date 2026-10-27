@@ -51,6 +51,11 @@ class NativeSolverDiagnostics(Protocol):
         ...
 
     @property
+    def projected_gradient_norm(self) -> list[float]:
+        """Starting-point projected objective-gradient L2 norms; not full KKT."""
+        ...
+
+    @property
     def trust_radius(self) -> list[float]:
         """Return the trust-radius history."""
         ...

@@ -54,6 +54,7 @@ typedef struct {
   double x[BOOP_SQP_ITERATIONS][BOOP_N];
   double objective[BOOP_SQP_ITERATIONS];
   double violation[BOOP_SQP_ITERATIONS];
+  double projected_gradient_norm[BOOP_SQP_ITERATIONS];
   double trust_radius[BOOP_SQP_ITERATIONS];
   double normal_step_norm[BOOP_SQP_ITERATIONS];
   double tangential_step_norm[BOOP_SQP_ITERATIONS];
