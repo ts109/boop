@@ -7,7 +7,7 @@ name = "boop"
 version = "0.0"
 authors = [{name = "Tillmann Stübler", email = "ts109@pm.me"}]
 dependencies = ["sympy", "setuptools"]
-requires-python = ">= 3.14"
+requires-python = ">= 3.13"
 
 [project.optional-dependencies]
 test = ["numpy", "pytest"]

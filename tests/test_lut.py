@@ -160,3 +160,28 @@ int main(void) {
     executable = tmp_path / "solver"
     subprocess.run(["cc", "-std=c11", "-pedantic-errors", str(main), *objects, "-lm", "-o", str(executable)], check=True)
     subprocess.run([str(executable)], check=True)
+
+
+def test_contiguous_lut_buffers_and_workspace_ownership() -> None:
+    """Exercise native copies, conversion, shape checks and reentrant calls."""
+    x, y = sympy.symbols("x y")
+    table = LUT((33, 35))
+    solver = create_compiled_solver(NonlinearProgram(
+        x=(x, y), f=(table(x, y) - 2)**2 + (y - 1)**2, luts=(table,)))
+    axes = numpy.arange(33.), numpy.arange(35.)
+    values = numpy.add.outer(*axes)
+    guess = numpy.array([1.2, .8])
+    with pytest.raises(ValueError, match="shape"):
+        solver(guess, luts=[(axes, values.ravel())])
+
+    class Reentrant:
+        def __float__(self) -> float:
+            solver(guess, luts=[(axes, values)])
+            return 0.
+
+    with pytest.raises(RuntimeError, match="already in use"):
+        solver([Reentrant(), .8], luts=[(axes, values)])
+    for samples in (values, values.astype(numpy.float32), numpy.asfortranarray(values)):
+        samples.flags.writeable = False
+        result = solver(guess, luts=[(axes, samples)])
+        numpy.testing.assert_allclose(result, [1, 1], atol=1e-6)

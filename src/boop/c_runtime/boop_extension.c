@@ -1,4 +1,5 @@
 #include <Python.h>
+#include <string.h>
 
 #include "boop_runtime.h"
 
@@ -11,6 +12,7 @@ typedef struct {
 
 typedef struct {
   PyObject_HEAD BoopWorkspace workspace;
+  int busy;
   BoopLutInput lut_inputs[BOOP_STORAGE(BOOP_LUT_COUNT)];
   double lut_storage[BOOP_STORAGE(BOOP_LUT_INPUT_SIZE)];
 } PyBoopSolver;
@@ -176,8 +178,44 @@ static PyTypeObject PyBoopDiagnosticsType = {
     .tp_getset = diagnostics_getset,
 };
 
+/* Return 1 for a native contiguous array, 0 for ordinary sequences. */
+static int copy_buffer(PyObject *object, Py_ssize_t rows, Py_ssize_t cols,
+                       double *destination, const char *name) {
+  if (!PyObject_CheckBuffer(object)) return 0;
+  Py_buffer view;
+  if (PyObject_GetBuffer(object, &view, PyBUF_FULL_RO) < 0) return -1;
+  int doubles = !strcmp(view.format, "d") && view.itemsize == sizeof(double);
+  int floats = !strcmp(view.format, "f") && view.itemsize == sizeof(float);
+  if ((!doubles && !floats) || !PyBuffer_IsContiguous(&view, 'C')) {
+    PyBuffer_Release(&view);
+    return 0;
+  }
+  if (view.ndim != (cols ? 2 : 1) || view.shape[0] != rows ||
+      (cols && view.shape[1] != cols)) {
+    PyBuffer_Release(&view);
+    PyErr_Format(PyExc_ValueError, "incorrect %s shape", name);
+    return -1;
+  }
+  /* Small vectors are cheaper to copy than to hand off the GIL. */
+  PyThreadState *state = view.len >= 4096 ? PyEval_SaveThread() : NULL;
+  if (doubles) {
+    if (view.len) memcpy(destination, view.buf, view.len);
+  } else {
+    for (Py_ssize_t i = 0; i < view.len / (Py_ssize_t)sizeof(float); ++i) {
+      float value;
+      memcpy(&value, (char *)view.buf + i * sizeof(float), sizeof(value));
+      destination[i] = value;
+    }
+  }
+  if (state) PyEval_RestoreThread(state);
+  PyBuffer_Release(&view);
+  return 1;
+}
+
 static int read_vector(PyObject *object, Py_ssize_t expected,
                        double *destination, const char *name) {
+  int copied = copy_buffer(object, expected, 0, destination, name);
+  if (copied) return copied < 0 ? -1 : 0;
   PyObject *sequence = PySequence_Fast(object, name);
   if (!sequence)
     return -1;
@@ -242,9 +280,11 @@ static int read_luts(PyObject *object, BoopLutInput *inputs, double *storage) {
     }
     inputs[k].values = storage;
     PyObject *values = PySequence_Fast_GET_ITEM(table, 1);
+    int copied = dimensions == 2 ? copy_buffer(values, nx, ny, storage, "LUT values") : 0;
+    if (copied < 0) goto table_failure;
     if (dimensions == 1) {
       if (read_vector(values, nx, storage, "LUT values") < 0) goto table_failure;
-    } else {
+    } else if (!copied) {
       rows = PySequence_Fast(values, "LUT values must be a sequence of rows");
       if (!rows) goto table_failure;
       if (PySequence_Fast_GET_SIZE(rows) != nx) {
@@ -272,7 +312,7 @@ static int read_luts(PyObject *object, BoopLutInput *inputs, double *storage) {
   return 0;
 }
 
-static PyObject *solver_call(PyBoopSolver *self, PyObject *args,
+static PyObject *solve(PyBoopSolver *self, PyObject *args,
                              PyObject *kwargs) {
   static char *keywords[] = {"initial_guess", "parameters", "diagnostics", "luts",
                              NULL};
@@ -342,6 +382,18 @@ static PyObject *solver_call(PyBoopSolver *self, PyObject *args,
   }
   PyTuple_SET_ITEM(result, 0, solution_object);
   PyTuple_SET_ITEM(result, 1, (PyObject *)native);
+  return result;
+}
+
+static PyObject *solver_call(PyBoopSolver *self, PyObject *args, PyObject *kwargs) {
+  /* Protect the reusable workspace through conversions, solve and diagnostics. */
+  if (self->busy) {
+    PyErr_SetString(PyExc_RuntimeError, "solver instance is already in use");
+    return NULL;
+  }
+  self->busy = 1;
+  PyObject *result = solve(self, args, kwargs);
+  self->busy = 0;
   return result;
 }
 

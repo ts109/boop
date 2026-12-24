@@ -149,6 +149,9 @@ class CompiledSolver:
         Each entry in ``luts`` is ``(nodes, values)``. ``nodes`` contains one
         sequence per axis; 2D ``values`` contains rows indexed by the first
         axis. Shapes and slot ordering come from the generated C interface.
+        C-contiguous native float32 and float64 buffers are copied directly.
+        Keep inputs stable throughout the call. Concurrent calls require
+        separate solver instances because each owns a mutable workspace.
         """
         raw = self._native(initial_guess, parameters, diagnostics, luts)
         if not diagnostics:
