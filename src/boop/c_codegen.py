@@ -78,10 +78,14 @@ def _config_header(program: GeneratedProgram, options: SolverOptions) -> str:
 #define BOOP_TANGENTIAL_DAMPING {options.tangential_damping:.17g}
 #define BOOP_CURVATURE_FLOOR {options.curvature_floor:.17g}
 #define BOOP_FACTORIZATION_TOLERANCE {options.factorization_tolerance:.17g}
+#define BOOP_FILTER_SWITCH {options.filter_switch:.17g}
+#define BOOP_TRUST_ACCEPT {options.trust_accept:.17g}
+#define BOOP_TRUST_GOOD {options.trust_good:.17g}
 #define BOOP_FILTER_BETA {options.filter_beta:.17g}
 #define BOOP_FILTER_GAMMA {options.filter_gamma:.17g}
 #define BOOP_BOUND_TOLERANCE {options.bound_tolerance:.17g}
 #define BOOP_ACTIVE_SET_STATIONARITY_TOLERANCE {options.active_set_stationarity_tolerance:.17g}
+#define BOOP_FEASIBILITY_TOLERANCE {options.feasibility_tolerance:.17g}
 #define BOOP_RESTORATION_TOLERANCE {options.restoration_tolerance:.17g}
 #define BOOP_ACTIVE_SET_FEASIBILITY_TOLERANCE {options.active_set_feasibility_tolerance:.17g}
 #define BOOP_ACTIVE_SET_INDEPENDENCE_TOLERANCE {options.active_set_independence_tolerance:.17g}

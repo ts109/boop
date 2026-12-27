@@ -90,8 +90,31 @@ problem-specific sparse LDLᵀ schedule. At runtime Boop:
 5. computes the tangential step with projected Steihaug CG;
 6. converts a blocking box constraint into a transition-only SQP iteration;
 7. tries a box-feasible second-order correction and the uncorrected step; and
-8. globalizes objective value against equality violation with the full-history
-   filter.
+8. checks both trial types against the current point and a selective filter.
+
+The switching and filter updates follow the composite-step SQP filter in
+[Fletcher et al., Algorithm 2.1](https://pure.unamur.be/ws/portalfiles/portal/1420623/SIAM35725.pdf#page=9).
+For a positive predicted objective decrease of at least
+`filter_switch * violation**2`, the actual decrease must reach
+`trust_accept` times the prediction. The quadratic model uses the trial's
+full displacement. A ratio of at least `trust_good` expands the radius by
+`trust_expand` when the step uses at least 90% of the radius. The default initial radius is 0.5. Other accepted
+steps preserve the radius. Rejection multiplies it by `trust_shrink`.
+
+Only accepted feasibility steps add the previous point to the filter,
+discarding entries it dominates. The initial filter is empty.
+The native solver keeps the lowest-cost feasible point seen among the
+box-projected initial guess and accepted iterates. It returns the terminal
+point if feasible, otherwise the retained point. If none qualified, it
+returns the least-violating point with `feasible=False`. Feasibility uses
+the equality infinity norm and `feasibility_tolerance` (default 1e-8).
+This selection does not change the search or the diagnostic history.
+
+With diagnostics enabled, `result.objective`, `result.violation` and
+`result.feasible` describe `result.x`. The zero-based `result.iteration`
+identifies the returned history row, with -1 for a retained initial point.
+The C API exposes the same metadata in `workspace.result` after BOOP_OK.
+Without diagnostics Python returns the same vector alone.
 
 The initial guess is projected onto the box. Bound crossings never reach the
 filter: blocking bounds update the working set while the iterate, trust radius,

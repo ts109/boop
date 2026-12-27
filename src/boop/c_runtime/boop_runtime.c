@@ -106,6 +106,12 @@ static void steihaug(const BoopWorkspace *work, const BoopModel *model,
     return;
   }
   project(work, model, gradient, residual);
+  /* A regularized projection can leave a tiny normal component. Refine
+     near cancellation before CG scales this error to the trust boundary. */
+  if (BOOP_M && norm(BOOP_N, residual) < sqrt(DBL_EPSILON) * norm(BOOP_N, gradient)) {
+    project(work, model, residual, trial);
+    copy_vector(residual, trial);
+  }
   for (int i = 0; i < BOOP_N; ++i)
     residual[i] = direction[i] = -residual[i];
   double residual_sq = dot(BOOP_N, residual, residual);
@@ -170,22 +176,59 @@ static void steihaug(const BoopWorkspace *work, const BoopModel *model,
   step->cg_final = sqrt(residual_sq);
 }
 
-static bool filter_accepts(BoopWorkspace *work, int *entries,
-                           const BoopModel *candidate) {
-  double theta = violation(candidate);
-  for (int i = 0; i < *entries; ++i) {
-    bool objective = candidate->objective + BOOP_FILTER_GAMMA * theta <=
-                     work->filter_objective[i];
-    bool feasibility =
-        work->filter_violation[i] > BOOP_BOUND_TOLERANCE &&
-        theta <= (1.0 - BOOP_FILTER_BETA) * work->filter_violation[i];
-    if (!(objective || feasibility))
-      return false;
+typedef enum { REJECT, FEASIBILITY, OBJECTIVE, EXPAND } TrialDecision;
+
+static bool improves(double f, double theta, double reference_f, double reference_theta) {
+  return f + BOOP_FILTER_GAMMA * theta <= reference_f ||
+         (reference_theta > BOOP_BOUND_TOLERANCE &&
+          theta <= (1.0 - BOOP_FILTER_BETA) * reference_theta);
+}
+
+/* Both the corrected and ordinary trial face the same immutable filter.
+   Evaluate the model on the actual displacement, including any correction. */
+static TrialDecision assess_trial(const BoopWorkspace *work, int entries,
+                                  const BoopModel *current, const BoopModel *trial,
+                                  const double *step, double trust) {
+  double length = norm(BOOP_N, step);
+  double theta = violation(trial), initial = violation(current);
+  if (length <= DBL_EPSILON ||
+      !improves(trial->objective, theta, current->objective, initial))
+    return REJECT;
+  for (int i = 0; i < entries; ++i)
+    if (!improves(trial->objective, theta, work->filter_objective[i],
+                  work->filter_violation[i]))
+      return REJECT;
+
+  double predicted = -dot(BOOP_N, current->gradient, step);
+  for (int i = 0; i < BOOP_N; ++i)
+    predicted -= 0.5 * step[i] * dot(BOOP_N, current->hessian + i * BOOP_N, step);
+  if (!isfinite(predicted))
+    return REJECT;
+  if (predicted <= 0.0 || predicted < BOOP_FILTER_SWITCH * initial * initial)
+    return FEASIBILITY;
+
+  double actual = current->objective - trial->objective;
+  if (actual < BOOP_TRUST_ACCEPT * predicted)
+    return REJECT;
+  if (actual >= BOOP_TRUST_GOOD * predicted && length >= 0.9 * trust)
+    return EXPAND;
+  return OBJECTIVE;
+}
+
+/* Insert the point we left on an h-step, removing dominated entries. */
+static int augment_filter(BoopWorkspace *work, int entries, const BoopModel *current) {
+  double theta = violation(current);
+  int kept = 0;
+  for (int i = 0; i < entries; ++i) {
+    if (current->objective <= work->filter_objective[i] &&
+        theta <= work->filter_violation[i])
+      continue;
+    work->filter_objective[kept] = work->filter_objective[i];
+    work->filter_violation[kept++] = work->filter_violation[i];
   }
-  work->filter_objective[*entries] = candidate->objective;
-  work->filter_violation[*entries] = theta;
-  ++*entries;
-  return true;
+  work->filter_objective[kept] = current->objective;
+  work->filter_violation[kept] = theta;
+  return kept + 1;
 }
 
 /* Remaining solver routines are intentionally ordinary loops: generated code
@@ -425,6 +468,20 @@ static void record(BoopDiagnostics *diag, int k, const BoopWorkspace *work,
   diag->cg_final_rayleigh[k] = step->cg_rayleigh;
 }
 
+static BoopSolutionInfo solution_info(const BoopModel *model, int iteration) {
+  double theta = violation(model);
+  return (BoopSolutionInfo){model->objective, theta, theta <= BOOP_FEASIBILITY_TOLERANCE, iteration};
+}
+
+static bool better_incumbent(BoopSolutionInfo trial, BoopSolutionInfo best) {
+  if (trial.feasible != best.feasible)
+    return trial.feasible;
+  if (!trial.feasible && trial.violation != best.violation)
+    return trial.violation < best.violation;
+  return trial.objective < best.objective ||
+         (trial.objective == best.objective && trial.violation < best.violation);
+}
+
 BoopStatus boop_solve(BoopWorkspace *work, const double *initial,
                       const double *parameters, const BoopLutInput *luts, double *solution,
                       BoopDiagnostics *diag) {
@@ -458,8 +515,10 @@ BoopStatus boop_solve(BoopWorkspace *work, const double *initial,
   status = boop_evaluate(work->x, parameters, work, &current);
   if (status)
     return status;
-  /* The projected initial point is the first filter entry. */
-  filter_accepts(work, &filter_entries, &current);
+  /* The output buffer holds the incumbent independently of the SQP path. */
+  BoopSolutionInfo last = solution_info(&current, -1);
+  work->result = last;
+  copy_vector(solution, work->x);
   for (int iteration = 0; iteration < BOOP_SQP_ITERATIONS; ++iteration) {
     BoopStep step;
     initialize_step(&step);
@@ -528,12 +587,12 @@ BoopStatus boop_solve(BoopWorkspace *work, const double *initial,
     status = boop_evaluate(bo_x, parameters, work, &bo);
     if (status)
       return status;
-    bool accepted = false;
+    TrialDecision decision = REJECT;
     int procedure = BOOP_REJECTED;
     const BoopModel *chosen = &current;
     const double *chosen_x = work->x;
-    double chosen_step[BOOP_N] = {0.0};
 #if BOOP_NONLINEAR_EQUALITIES
+    double chosen_step[BOOP_N];
     correction_step(work, &current, &bo, bo_x, trust, step.correction);
     double correction_fraction = box_step_fraction(bo_x, step.correction, &current);
     for (int i = 0; i < BOOP_N; ++i) {
@@ -545,26 +604,34 @@ BoopStatus boop_solve(BoopWorkspace *work, const double *initial,
       return status;
     for (int i = 0; i < BOOP_N; ++i)
       chosen_step[i] = step.compound[i] + step.correction[i];
-    if (box_feasible(soc_x, &current) &&
-        norm(BOOP_N, chosen_step) > DBL_EPSILON &&
-        filter_accepts(work, &filter_entries, &soc)) {
-      accepted = true;
+    if (box_feasible(soc_x, &current))
+      decision = assess_trial(work, filter_entries, &current, &soc, chosen_step, trust);
+    if (decision != REJECT) {
       procedure = BOOP_BYRD_OMOJOKUN_SOC;
       chosen = &soc;
       chosen_x = soc_x;
     }
 #endif
-    if (!accepted && norm(BOOP_N, step.compound) > DBL_EPSILON &&
-        filter_accepts(work, &filter_entries, &bo)) {
-      accepted = true;
-      procedure = BOOP_BYRD_OMOJUKUN;
-      chosen = &bo;
-      chosen_x = bo_x;
-      copy_vector(chosen_step, step.compound);
+    if (decision == REJECT) {
+      decision = assess_trial(work, filter_entries, &current, &bo, step.compound, trust);
+      if (decision != REJECT) {
+        procedure = BOOP_BYRD_OMOJUKUN;
+        chosen = &bo;
+        chosen_x = bo_x;
+      }
     }
+    bool accepted = decision != REJECT;
     if (accepted) {
+      if (decision == FEASIBILITY)
+        filter_entries = augment_filter(work, filter_entries, &current);
+      if (decision == EXPAND)
+        trust *= BOOP_TRUST_EXPAND;
       copy_vector(work->x, chosen_x);
-      trust = BOOP_TRUST_EXPAND * norm(BOOP_N, chosen_step);
+      last = solution_info(chosen, iteration);
+      if (better_incumbent(last, work->result)) {
+        work->result = last;
+        copy_vector(solution, chosen_x);
+      }
     } else {
       /* Drop speculative bounds that the rejected trial never reached. */
       trust *= BOOP_TRUST_SHRINK;
@@ -581,6 +648,12 @@ BoopStatus boop_solve(BoopWorkspace *work, const double *initial,
     trust = fmax(trust, DBL_EPSILON);
     record(diag, iteration, work, chosen, &step, procedure, accepted, trust);
   }
-  copy_vector(solution, work->x);
+  /* Preserve a feasible terminal point even if an earlier point traded
+     greater residual for lower cost inside the feasibility tolerance. */
+  if (last.feasible || last.iteration == work->result.iteration) {
+    work->result = last;
+    work->result.iteration = BOOP_SQP_ITERATIONS - 1;
+    copy_vector(solution, work->x);
+  }
   return BOOP_OK;
 }

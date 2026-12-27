@@ -122,13 +122,21 @@ class CompiledSolverResult:
     Attributes
     ----------
     x
-        Final decision vector.
+        Returned decision vector, possibly retained from an earlier iteration.
+    objective, violation, feasible
+        Metrics of the returned vector, independent of the terminal history.
+    iteration
+        Returned diagnostic row, or -1 for the projected initial point.
     diagnostics
         Extension-backed diagnostic structure.
     """
 
     x: list[float]
     diagnostics: NativeSolverDiagnostics
+    objective: float
+    violation: float
+    feasible: bool
+    iteration: int
 
 
 class CompiledSolver:
@@ -156,8 +164,7 @@ class CompiledSolver:
         raw = self._native(initial_guess, parameters, diagnostics, luts)
         if not diagnostics:
             return cast(list[float], raw)
-        solution, native_diagnostics = raw
-        return CompiledSolverResult(cast(list[float], solution), cast(NativeSolverDiagnostics, native_diagnostics))
+        return CompiledSolverResult(*raw)
 
 
 def create_compiled_solver(nlp: NonlinearProgram, options: SolverOptions | None = None, *, cache_directory: str | Path | None = None, share_subexpressions: bool = True) -> CompiledSolver:

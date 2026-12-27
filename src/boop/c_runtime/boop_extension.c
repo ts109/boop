@@ -374,15 +374,10 @@ static PyObject *solve(PyBoopSolver *self, PyObject *args,
   }
   if (!native)
     return solution_object;
-  PyObject *result = PyTuple_New(2);
-  if (!result) {
-    Py_DECREF(solution_object);
-    Py_DECREF(native);
-    return NULL;
-  }
-  PyTuple_SET_ITEM(result, 0, solution_object);
-  PyTuple_SET_ITEM(result, 1, (PyObject *)native);
-  return result;
+  BoopSolutionInfo info = self->workspace.result;
+  return Py_BuildValue("(NNddOi)", solution_object, (PyObject *)native,
+                       info.objective, info.violation, info.feasible ? Py_True : Py_False,
+                       info.iteration);
 }
 
 static PyObject *solver_call(PyBoopSolver *self, PyObject *args, PyObject *kwargs) {

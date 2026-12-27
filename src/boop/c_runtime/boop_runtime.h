@@ -69,6 +69,13 @@ typedef struct {
 } BoopDiagnostics;
 
 typedef struct {
+  double objective, violation;
+  int feasible;
+  int iteration; /* -1 for projected initial point, otherwise zero-based */
+} BoopSolutionInfo;
+
+typedef struct {
+  BoopSolutionInfo result;
   double lut_fields[BOOP_STORAGE(BOOP_LUT_FIELDS)];
   double lut_scratch[2 * BOOP_LUT_MAX_AXIS];
   const double *lut_nodes[BOOP_STORAGE(BOOP_LUT_COUNT)][2];

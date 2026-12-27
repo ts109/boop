@@ -154,7 +154,9 @@ def test_second_order_correction_stops_at_box_instead_of_being_discarded():
     model = NonlinearProgram(x=(x, y), f=-x-y, g=(y-x**2,),
                              lb=(0, -sympy.oo), ub=(sympy.oo, sympy.Rational(351, 1000)))
     result = create_compiled_solver(model, SolverOptions(sqp_iterations=1, initial_trust_radius=numpy.sqrt(.02)))([.5, .25], diagnostics=True)
-    numpy.testing.assert_allclose(result.x, [.599, .351], atol=1e-8)
+    numpy.testing.assert_allclose(result.diagnostics.x[0], [.599, .351], atol=1e-8)
+    assert result.feasible and result.iteration == -1
+    assert result.x == [.5, .25]
     assert result.diagnostics.procedure == ['byrd-omojukun-soc']
     assert result.diagnostics.violation[0] < .01
 
@@ -183,3 +185,89 @@ def test_projected_gradient_diagnostic_at_active_bound():
     assert result.diagnostics.projected_gradient_norm[0] == pytest.approx(4.)
     assert result.diagnostics.projected_gradient_norm[-1] == pytest.approx(0.)
     assert result.x == pytest.approx([1.])
+
+
+def test_filter_requires_sufficient_model_reduction():
+    """The full step reduces cost by only 0.5% of the predicted unit decrease."""
+    x = sympy.Symbol("x")
+    model = NonlinearProgram(x=(x,), f=-x + sympy.Rational(199, 200)*x**4)
+    solver = create_compiled_solver(model, SolverOptions(sqp_iterations=2, initial_trust_radius=1.))
+    result = solver([0.], diagnostics=True)
+    assert result.diagnostics.accepted == [0, 1]
+    assert result.diagnostics.trust_radius == pytest.approx([.5, .5])
+    assert result.x == pytest.approx([.5])
+    numpy.testing.assert_allclose(solver([0.]), result.x)
+
+
+def test_small_interior_step_preserves_trust_radius():
+    x = sympy.Symbol("x")
+    model = NonlinearProgram(x=(x,), f=x**2)
+    result = create_compiled_solver(model, SolverOptions(sqp_iterations=1, initial_trust_radius=1.))([.001], diagnostics=True)
+    assert result.diagnostics.accepted[0]
+    assert result.diagnostics.trust_radius == [1.]
+
+
+def test_objective_step_does_not_permanently_block_repair():
+    """A fixed bound activates normal-only repair after leaving the parabola."""
+    x, y, z = sympy.symbols("x y z")
+    model = NonlinearProgram(x=(x, y, z), f=-x+y/2+30*y**2+z**2, g=(y-x**2,),
+                             lb=(-sympy.oo, -sympy.oo, 0), ub=(sympy.oo, sympy.oo, 0))
+    solver = create_compiled_solver(model, SolverOptions(sqp_iterations=3, initial_trust_radius=1.))
+    diag = solver([0., 0., 0.], diagnostics=True).diagnostics
+    assert diag.trust_radius == pytest.approx([2., 2., 2.])
+    assert diag.objective[0] < 0 < diag.objective[1]
+    assert diag.violation[0] > diag.violation[1] > diag.violation[2]
+    assert diag.violation[2] < .001
+
+
+@pytest.mark.parametrize("options", [{"filter_switch": 0}, {"trust_accept": 0}, {"trust_good": 1},
+                                     {"trust_accept": .5, "trust_good": .4}])
+def test_invalid_filter_thresholds(options):
+    with pytest.raises(ValueError):
+        SolverOptions(**options)
+
+
+def test_normal_gradient_is_not_scaled_to_a_tangential_boundary_step():
+    """The equality fixes x, even with a large objective derivative in x."""
+    x, y = sympy.symbols("x y")
+    problem = NonlinearProgram(x=(x, y), f=1000*x+y**2, g=(x-1,))
+    result = create_compiled_solver(problem, SolverOptions(sqp_iterations=1))([1., 0.], diagnostics=True)
+    assert result.diagnostics.tangential_step_norm == [0.]
+    assert result.x == pytest.approx([1., 0.])
+
+
+def test_incumbent_survives_infeasible_last_step_without_rewriting_history():
+    x, y = sympy.symbols("x y")
+    problem = NonlinearProgram(x=(x, y), f=-x+y/2+30*y**2, g=(y-x**2,))
+    options = SolverOptions(sqp_iterations=2, initial_trust_radius=.125, feasibility_tolerance=.01)
+    solver = create_compiled_solver(problem, options)
+    result = solver([0., 0.], diagnostics=True)
+    history = result.diagnostics
+    assert history.violation[0] < .01 < history.violation[1]
+    assert history.objective[1] < history.objective[0] < 0
+    assert result.feasible and result.iteration == 0
+    assert result.x == history.x[0] == solver([0., 0.])
+    assert result.objective == history.objective[0]
+    assert result.violation == history.violation[0]
+    assert history.x[1] != result.x
+
+
+def test_projected_initial_incumbent_and_workspace_reset():
+    x, y = sympy.symbols("x y")
+    problem = NonlinearProgram(x=(x, y), f=-x+y/2+30*y**2, g=(y-x**2,), lb=(0, -sympy.oo))
+    solver = create_compiled_solver(problem, SolverOptions(sqp_iterations=1, initial_trust_radius=.5))
+    result = solver([-1., 0.], diagnostics=True)
+    assert result.diagnostics.violation[-1] > .1
+    assert result.feasible and result.iteration == -1
+    assert result.objective == result.violation == 0.
+    assert result.x == solver([-1., 0.]) == [0., 0.]
+    failed = solver([0., 5.], diagnostics=True)
+    assert not failed.feasible
+    assert 0 < failed.violation < 5
+    assert failed.x == failed.diagnostics.x[-1] == solver([0., 5.])
+
+
+@pytest.mark.parametrize("value", [-1., numpy.nan, numpy.inf])
+def test_invalid_feasibility_tolerance(value):
+    with pytest.raises(ValueError, match="feasibility_tolerance"):
+        SolverOptions(feasibility_tolerance=value)
