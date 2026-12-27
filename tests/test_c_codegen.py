@@ -21,7 +21,7 @@ def test_generated_c_builds_as_a_standalone_solver(tmp_path: Path) -> None:
         """#include <math.h>
 #include "boop_runtime.h"
 int main(void) {
-  BoopWorkspace workspace;
+  BoopWorkspace workspace = {0};
   double initial[BOOP_N] = {4.0, -5.0};
   double parameters[BOOP_STORAGE(BOOP_P)] = {0.0};
   double solution[BOOP_N];

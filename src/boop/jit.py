@@ -31,6 +31,21 @@ class NativeSolverDiagnostics(Protocol):
         ...
 
     @property
+    def blocking_fraction(self) -> list[float]:
+        """Return first blocking fractions, or one for unrestricted steps."""
+        ...
+
+    @property
+    def blocking_variable(self) -> list[int]:
+        """Return first blocking indices, or -1 without a blocker."""
+        ...
+
+    @property
+    def transition_reason(self) -> list[str]:
+        """Return working-set change reasons."""
+        ...
+
+    @property
     def accepted(self) -> list[int]:
         """Return iteration acceptance flags."""
         ...

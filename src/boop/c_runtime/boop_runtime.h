@@ -49,6 +49,9 @@ typedef struct {
 } BoopModel;
 
 typedef struct {
+  double blocking_fraction[BOOP_SQP_ITERATIONS];
+  int blocking_variable[BOOP_SQP_ITERATIONS];
+  const char *transition_reason[BOOP_SQP_ITERATIONS];
   int procedure[BOOP_SQP_ITERATIONS];
   int accepted[BOOP_SQP_ITERATIONS];
   double x[BOOP_SQP_ITERATIONS][BOOP_N];
@@ -76,6 +79,7 @@ typedef struct {
 
 typedef struct {
   BoopSolutionInfo result;
+  signed char warm_bounds[BOOP_N]; /* Zero-initialize workspace before first use. */
   double lut_fields[BOOP_STORAGE(BOOP_LUT_FIELDS)];
   double lut_scratch[2 * BOOP_LUT_MAX_AXIS];
   const double *lut_nodes[BOOP_STORAGE(BOOP_LUT_COUNT)][2];

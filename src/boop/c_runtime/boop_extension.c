@@ -89,8 +89,7 @@ static PyObject *diagnostics_active_bounds(PyBoopDiagnostics *self,
   return outer;
 }
 
-static PyObject *diagnostics_procedure(PyBoopDiagnostics *self, void *closure) {
-  (void)closure;
+static PyObject *iteration_names(PyBoopDiagnostics *self, int reasons) {
   static const char *names[] = {"active-set-update", "byrd-omojukun-soc",
                                 "byrd-omojukun", "rejected"};
   PyObject *result = PyList_New(BOOP_SQP_ITERATIONS);
@@ -98,7 +97,8 @@ static PyObject *diagnostics_procedure(PyBoopDiagnostics *self, void *closure) {
     return NULL;
   for (int i = 0; i < BOOP_SQP_ITERATIONS; ++i) {
     PyObject *name =
-        PyUnicode_FromString(names[self->diagnostics.procedure[i]]);
+        PyUnicode_FromString(reasons ? self->diagnostics.transition_reason[i]
+                                     : names[self->diagnostics.procedure[i]]);
     if (!name) {
       Py_DECREF(result);
       return NULL;
@@ -106,6 +106,16 @@ static PyObject *diagnostics_procedure(PyBoopDiagnostics *self, void *closure) {
     PyList_SET_ITEM(result, i, name);
   }
   return result;
+}
+
+static PyObject *diagnostics_procedure(PyBoopDiagnostics *self, void *closure) {
+  (void)closure;
+  return iteration_names(self, 0);
+}
+
+static PyObject *diagnostics_transition_reason(PyBoopDiagnostics *self, void *closure) {
+  (void)closure;
+  return iteration_names(self, 1);
 }
 
 #define DOUBLE_GETTER(name, field)                                             \
@@ -132,9 +142,14 @@ DOUBLE_GETTER(diagnostics_cg_final_curvature, cg_final_curvature)
 DOUBLE_GETTER(diagnostics_cg_final_rayleigh, cg_final_rayleigh)
 INT_GETTER(diagnostics_accepted, accepted)
 INT_GETTER(diagnostics_cg_iterations, cg_iterations)
+DOUBLE_GETTER(diagnostics_blocking_fraction, blocking_fraction)
+INT_GETTER(diagnostics_blocking_variable, blocking_variable)
 INT_GETTER(diagnostics_cg_stop_reason, cg_stop_reason)
 
 static PyGetSetDef diagnostics_getset[] = {
+    {"blocking_fraction", (getter)diagnostics_blocking_fraction, NULL, "First blocking fraction.", NULL},
+    {"blocking_variable", (getter)diagnostics_blocking_variable, NULL, "First blocking index.", NULL},
+    {"transition_reason", (getter)diagnostics_transition_reason, NULL, "Working-set change.", NULL},
     {"procedure", (getter)diagnostics_procedure, NULL, "Iteration procedures.",
      NULL},
     {"accepted", (getter)diagnostics_accepted, NULL, "Acceptance flags.", NULL},

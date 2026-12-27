@@ -13,6 +13,9 @@ typedef struct {
   double tangent[BOOP_N];
   double compound[BOOP_N];
   double correction[BOOP_N];
+  double blocking_fraction;
+  int blocking_variable;
+  const char *transition_reason;
   int cg_iterations;
   int cg_stop;
   double cg_initial;
@@ -49,6 +52,9 @@ static void initialize_step(BoopStep *step) {
   zero_vector(step->tangent);
   zero_vector(step->compound);
   zero_vector(step->correction);
+  step->blocking_fraction = 1.0;
+  step->blocking_variable = -1;
+  step->transition_reason = "none";
   step->cg_iterations = 0;
   step->cg_stop = BOOP_CG_ZERO_RADIUS;
   step->cg_initial = 0.0;
@@ -386,61 +392,75 @@ static bool box_feasible(const double *x, const BoopModel *model) {
 }
 #endif
 
-static int blocking_bound(const double *x, const double *step,
-                          const BoopModel *model, BoopWorkspace *work,
-                          double *fraction_limit) {
-  signed char *active = work->active;
-  double first = INFINITY;
+static bool reached_bound(const BoopModel *model, const double *x, int i,
+                          signed char side) {
+  double bound = side < 0 ? model->lower[i] : model->upper[i];
+  return side && fabs(x[i] - bound) <= BOOP_BOUND_TOLERANCE;
+}
+
+/* Warm starts and tied blockers share one rank test on the current factors. */
+static int activate_bounds(BoopWorkspace *work, const BoopModel *model,
+                           const signed char *candidates) {
   int remaining = BOOP_N - BOOP_M;
   for (int i = 0; i < BOOP_N; ++i)
-    if (active[i]) {
-      --remaining;
-    } else {
-      double fraction = INFINITY;
-      if (step[i] > BOOP_BOUND_TOLERANCE && isfinite(model->upper[i]))
-        fraction = (model->upper[i] - x[i]) / step[i];
-      if (step[i] < -BOOP_BOUND_TOLERANCE && isfinite(model->lower[i]))
-        fraction = (model->lower[i] - x[i]) / step[i];
-      if (fraction < first)
-        first = fraction;
-    }
-  if (!isfinite(first) || first > 1.0 + BOOP_BOUND_TOLERANCE)
-    return 0;
+    remaining -= work->active[i] != 0;
   int changed = 0;
   double axes[BOOP_N][BOOP_N];
-  for (int i = 0; i < BOOP_N; ++i)
-    if (!active[i]) {
-      double fraction = INFINITY;
-      if (step[i] > BOOP_BOUND_TOLERANCE && isfinite(model->upper[i]))
-        fraction = (model->upper[i] - x[i]) / step[i];
-      if (step[i] < -BOOP_BOUND_TOLERANCE && isfinite(model->lower[i]))
-        fraction = (model->lower[i] - x[i]) / step[i];
-      if (remaining > 0 && fabs(fraction - first) <=
-          BOOP_BOUND_TOLERANCE * fmax(1.0, fabs(first))) {
-        /* Count alone does not guarantee an independent working set. Reuse
-           the current factorization and orthogonalize tied bound normals. */
-        double normal[BOOP_N] = {0.0}, direction[BOOP_N];
-        normal[i] = 1.0;
-        project(work, model, normal, direction);
-        for (int j = 0; j < changed; ++j) {
-          double component = dot(BOOP_N, direction, axes[j]);
-          for (int k = 0; k < BOOP_N; ++k)
-            direction[k] -= component * axes[j][k];
-        }
-        double squared = dot(BOOP_N, direction, direction);
-        if (squared <= BOOP_ACTIVE_SET_INDEPENDENCE_TOLERANCE)
-          continue;
-        for (int k = 0; k < BOOP_N; ++k)
-          axes[changed][k] = direction[k] / sqrt(squared);
-        active[i] = step[i] < 0.0 ? -1 : 1;
-        --remaining;
-        ++changed;
-      }
+  for (int i = 0; i < BOOP_N && changed < remaining; ++i) {
+    if (!candidates[i] || work->active[i])
+      continue;
+    double normal[BOOP_N] = {0.0}, direction[BOOP_N];
+    normal[i] = 1.0;
+    project(work, model, normal, direction);
+    for (int j = 0; j < changed; ++j) {
+      double component = dot(BOOP_N, direction, axes[j]);
+      for (int k = 0; k < BOOP_N; ++k)
+        direction[k] -= component * axes[j][k];
     }
+    double squared = dot(BOOP_N, direction, direction);
+    if (squared <= BOOP_ACTIVE_SET_INDEPENDENCE_TOLERANCE)
+      continue;
+    for (int k = 0; k < BOOP_N; ++k)
+      axes[changed][k] = direction[k] / sqrt(squared);
+    work->active[i] = candidates[i];
+    ++changed;
+  }
+  return changed;
+}
+
+static int blocking_bound(const double *x, const double *step,
+                          const BoopModel *model, BoopWorkspace *work,
+                          BoopStep *trial) {
+  signed char *active = work->active;
+  double first = INFINITY;
+  double fractions[BOOP_N];
+  for (int i = 0; i < BOOP_N; ++i) {
+    fractions[i] = INFINITY;
+    if (active[i])
+      continue;
+    if (step[i] > BOOP_BOUND_TOLERANCE && isfinite(model->upper[i]))
+      fractions[i] = (model->upper[i] - x[i]) / step[i];
+    if (step[i] < -BOOP_BOUND_TOLERANCE && isfinite(model->lower[i]))
+      fractions[i] = (model->lower[i] - x[i]) / step[i];
+    if (fractions[i] < first) {
+      first = fractions[i];
+      trial->blocking_variable = i;
+    }
+  }
+  if (!isfinite(first) || first > 1.0 + BOOP_BOUND_TOLERANCE) {
+    trial->blocking_variable = -1;
+    return 0;
+  }
+  trial->blocking_fraction = fmax(0.0, fmin(1.0, first));
+  signed char candidates[BOOP_N] = {0};
+  for (int i = 0; i < BOOP_N; ++i)
+    if (fabs(fractions[i] - first) <= BOOP_BOUND_TOLERANCE * fmax(1.0, fabs(first)))
+      candidates[i] = step[i] < 0.0 ? -1 : 1;
+  int changed = activate_bounds(work, model, candidates);
   /* A full working set cannot accept another bound. Keep the trial inside
      the box instead of overconstraining the next equality factorization. */
-  if (!changed)
-    *fraction_limit = fmax(0.0, fmin(1.0, first));
+  if (changed)
+    trial->transition_reason = "activate";
   return changed;
 }
 
@@ -449,6 +469,9 @@ static void record(BoopDiagnostics *diag, int k, const BoopWorkspace *work,
                    int accepted, double trust) {
   if (!diag)
     return;
+  diag->blocking_fraction[k] = step->blocking_fraction;
+  diag->blocking_variable[k] = step->blocking_variable;
+  diag->transition_reason[k] = step->transition_reason;
   diag->procedure[k] = procedure;
   diag->accepted[k] = accepted;
   diag->objective[k] = model->objective;
@@ -495,6 +518,8 @@ BoopStatus boop_solve(BoopWorkspace *work, const double *initial,
 #if BOOP_NONLINEAR_EQUALITIES
   BoopModel soc;
 #endif
+  signed char incumbent_bounds[BOOP_N] = {0};
+  bool repair_after_release = false;
   int filter_entries = 0;
   double trust = BOOP_INITIAL_TRUST_RADIUS;
   for (int i = 0; i < BOOP_N; ++i) {
@@ -516,8 +541,7 @@ BoopStatus boop_solve(BoopWorkspace *work, const double *initial,
   if (status)
     return status;
   /* The output buffer holds the incumbent independently of the SQP path. */
-  BoopSolutionInfo last = solution_info(&current, -1);
-  work->result = last;
+  work->result = solution_info(&current, -1);
   copy_vector(solution, work->x);
   for (int iteration = 0; iteration < BOOP_SQP_ITERATIONS; ++iteration) {
     BoopStep step;
@@ -534,6 +558,20 @@ BoopStatus boop_solve(BoopWorkspace *work, const double *initial,
       project(work, &current, current.gradient, projected);
       diag->projected_gradient_norm[iteration] = norm(BOOP_N, projected);
     }
+    if (iteration == 0 && BOOP_SQP_ITERATIONS > 1) {
+      signed char candidates[BOOP_N] = {0};
+      for (int i = 0; i < BOOP_N; ++i)
+        if (reached_bound(&current, work->x, i, work->warm_bounds[i]))
+          candidates[i] = work->warm_bounds[i];
+      if (activate_bounds(work, &current, candidates)) {
+        for (int i = 0; i < BOOP_N; ++i)
+          incumbent_bounds[i] = work->active[i];
+        step.transition_reason = "warm-start";
+        record(diag, iteration, work, &current, &step, BOOP_ACTIVE_SET_UPDATE, 0,
+               trust);
+        continue;
+      }
+    }
     double restoration_multipliers[BOOP_N];
     normal_step(work, &current, work->x, step.normal, restoration_multipliers);
     double normal_length = norm(BOOP_N, step.normal);
@@ -541,6 +579,8 @@ BoopStatus boop_solve(BoopWorkspace *work, const double *initial,
     int removable = removable_bound(work, &current, restoration_multipliers,
                                     normal_length <= trust);
     if (removable >= 0) {
+      step.transition_reason = restoring_working_face(work, &current)
+                                   ? "restoration-release" : "objective-release";
       work->active[removable] = 0;
       record(diag, iteration, work, &current, &step, BOOP_ACTIVE_SET_UPDATE, 0,
              trust);
@@ -560,18 +600,36 @@ BoopStatus boop_solve(BoopWorkspace *work, const double *initial,
             current.hessian[row * BOOP_N + col] * step.normal[col];
     }
     double tangent_radius = sqrt(fmax(0.0, trust * trust - normal_length * normal_length));
-    if (restoring_working_face(work, &current))
+    if (repair_after_release || restoring_working_face(work, &current))
       tangent_radius = 0.0;
     steihaug(work, &current, gradient_at_normal, tangent_radius, &step);
     for (int i = 0; i < BOOP_N; ++i)
       step.compound[i] = step.normal[i] + step.tangent[i];
-    double fraction_limit = 1.0;
-    if (blocking_bound(work->x, step.compound, &current, work,
-                       &fraction_limit)) {
+    if (blocking_bound(work->x, step.compound, &current, work, &step)) {
+      if (iteration == 0)
+        for (int i = 0; i < BOOP_N; ++i)
+          incumbent_bounds[i] = work->active[i];
       record(diag, iteration, work, &current, &step, BOOP_ACTIVE_SET_UPDATE, 0,
              trust);
       continue;
     }
+    double fraction_limit = step.blocking_fraction;
+    /* A repair can fit the radius but be blocked by a dependent bound.
+       Reuse its duals and defer movement to the next factorization. */
+    if (fraction_limit <= BOOP_BOUND_TOLERANCE &&
+        restoring_working_face(work, &current)) {
+      removable = removable_bound(work, &current, restoration_multipliers, false);
+      if (removable >= 0) {
+        work->active[removable] = 0;
+        step.transition_reason = "blocked-release";
+        /* Even on an empty face, avoid reactivating the bound via the tangent. */
+        repair_after_release = true;
+        record(diag, iteration, work, &current, &step, BOOP_ACTIVE_SET_UPDATE, 0,
+               trust);
+        continue;
+      }
+    }
+    repair_after_release = false;
     for (int i = 0; i < BOOP_N; ++i) {
       step.normal[i] *= fraction_limit;
       step.tangent[i] *= fraction_limit;
@@ -627,10 +685,12 @@ BoopStatus boop_solve(BoopWorkspace *work, const double *initial,
       if (decision == EXPAND)
         trust *= BOOP_TRUST_EXPAND;
       copy_vector(work->x, chosen_x);
-      last = solution_info(chosen, iteration);
-      if (better_incumbent(last, work->result)) {
-        work->result = last;
+      BoopSolutionInfo trial = solution_info(chosen, iteration);
+      if (better_incumbent(trial, work->result)) {
+        work->result = trial;
         copy_vector(solution, chosen_x);
+        for (int i = 0; i < BOOP_N; ++i)
+          incumbent_bounds[i] = work->active[i];
       }
     } else {
       /* Drop speculative bounds that the rejected trial never reached. */
@@ -641,19 +701,17 @@ BoopStatus boop_solve(BoopWorkspace *work, const double *initial,
               work->active[i] < 0
                   ? fabs(work->x[i] - current.lower[i]) <= BOOP_BOUND_TOLERANCE
                   : fabs(work->x[i] - current.upper[i]) <= BOOP_BOUND_TOLERANCE;
-          if (!reached)
+          if (!reached) {
             work->active[i] = 0;
+            step.transition_reason = "rejection-cleanup";
+          }
         }
     }
     trust = fmax(trust, DBL_EPSILON);
     record(diag, iteration, work, chosen, &step, procedure, accepted, trust);
   }
-  /* Preserve a feasible terminal point even if an earlier point traded
-     greater residual for lower cost inside the feasibility tolerance. */
-  if (last.feasible || last.iteration == work->result.iteration) {
-    work->result = last;
-    work->result.iteration = BOOP_SQP_ITERATIONS - 1;
-    copy_vector(solution, work->x);
-  }
+  for (int i = 0; i < BOOP_N; ++i)
+    work->warm_bounds[i] = work->result.feasible && !work->fixed[i] &&
+                           reached_bound(&current, solution, i, incumbent_bounds[i]) ? incumbent_bounds[i] : 0;
   return BOOP_OK;
 }

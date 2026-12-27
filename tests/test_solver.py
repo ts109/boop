@@ -252,6 +252,22 @@ def test_incumbent_survives_infeasible_last_step_without_rewriting_history():
     assert history.x[1] != result.x
 
 
+def test_lower_cost_incumbent_beats_feasible_terminal_point():
+    x, y = sympy.symbols("x y")
+    problem = NonlinearProgram(x=(x, y), f=-x+y/2+30*y**2, g=(y-x**2,))
+    options = SolverOptions(sqp_iterations=3, initial_trust_radius=.125, feasibility_tolerance=.03)
+    solver = create_compiled_solver(problem, options)
+    result = solver([0., 0.], diagnostics=True)
+    history = result.diagnostics
+    assert len(history.x) == options.sqp_iterations
+    assert history.violation[-1] < history.violation[1] < options.feasibility_tolerance
+    assert history.objective[1] < history.objective[-1]
+    assert result.feasible and result.iteration == 1
+    assert result.x == history.x[1] == solver([0., 0.])
+    assert result.objective == history.objective[1]
+    assert result.violation == history.violation[1]
+
+
 def test_projected_initial_incumbent_and_workspace_reset():
     x, y = sympy.symbols("x y")
     problem = NonlinearProgram(x=(x, y), f=-x+y/2+30*y**2, g=(y-x**2,), lb=(0, -sympy.oo))
@@ -271,3 +287,69 @@ def test_projected_initial_incumbent_and_workspace_reset():
 def test_invalid_feasibility_tolerance(value):
     with pytest.raises(ValueError, match="feasibility_tolerance"):
         SolverOptions(feasibility_tolerance=value)
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_blocked_repair_releases_reached_bound_without_moving(extra):
+    """Recover from both full and rank-dependent faces at a zero blocker."""
+    x, y, z = sympy.symbols("x y z")
+    model = NonlinearProgram(x=(x, y, z) if extra else (x, y), f=10*x,
+                             g=(x+y-1,), lb=(0, -2, -2) if extra else (0, -2),
+                             ub=(2, 0, 2) if extra else (2, 0))
+    options = SolverOptions(sqp_iterations=4, initial_trust_radius=2.)
+    result = create_compiled_solver(model, options)([0.] * model.dimension, diagnostics=True)
+    trace = result.diagnostics
+    assert trace.transition_reason == ["activate", "blocked-release", "activate", "none"]
+    assert trace.blocking_variable[:3] == [0, 1, 1]
+    assert trace.blocking_fraction[:3] == [0., 0., 0.]
+    assert trace.trust_radius[:3] == [2.] * 3
+    assert trace.procedure[:3] == ["active-set-update"] * 3
+    assert not any(trace.active_bounds[1])
+    numpy.testing.assert_array_equal(trace.x[:3], numpy.zeros((3, model.dimension)))
+    numpy.testing.assert_allclose(result.x[:2], [1., 0.], atol=1e-8)
+    assert result.feasible
+
+
+def test_blocked_repair_without_adverse_multiplier_keeps_rejection_fallback():
+    """An impossible repair must not release a correctly signed bound."""
+    x, y = sympy.symbols("x y")
+    model = NonlinearProgram(x=(x, y), f=x+y, g=(x+y-1,), ub=(0, 0))
+    options = SolverOptions(sqp_iterations=2, initial_trust_radius=2.)
+    trace = create_compiled_solver(model, options)([0., 0.], diagnostics=True).diagnostics
+    assert trace.procedure == ["active-set-update", "rejected"]
+    assert trace.blocking_fraction[1] == 0.
+    assert trace.trust_radius[1] < trace.trust_radius[0]
+    assert trace.active_bounds[1] == trace.active_bounds[0]
+
+
+def test_native_warm_start_is_local_and_rechecks_contacts():
+    x, limit = sympy.symbols("x limit")
+    model = NonlinearProgram(x=(x,), f=(x-3)**2, ub=(limit,), parameters=(limit,))
+    options = SolverOptions(sqp_iterations=5, initial_trust_radius=2.)
+    solver = create_compiled_solver(model, options)
+    other = create_compiled_solver(model, options)
+    solver([0.], [1.])
+    assert other([1.], [1.], diagnostics=True).diagnostics.transition_reason[0] == "activate"
+    for _ in range(2):
+        result = solver([1.], [1.], diagnostics=True)
+        trace = result.diagnostics
+        assert trace.transition_reason[0] == "warm-start"
+        assert trace.active_bounds[0] == [1]
+        assert trace.x[0] == [1.]
+        assert trace.trust_radius[0] == 2.
+        assert result.iteration == -1
+    moved = solver([1.], [2.], diagnostics=True)
+    assert moved.diagnostics.transition_reason[0] == "activate"
+    assert moved.x == [2.]
+
+
+def test_warm_start_rechecks_rank_after_jacobian_change():
+    x, y, p = sympy.symbols("x y p")
+    model = NonlinearProgram(x=(x, y), f=(x-2)**2+(y-1)**2,
+                             g=(p*(x-1)+(1-p)*y,), ub=(1, 2), parameters=(p,))
+    solver = create_compiled_solver(model, SolverOptions(sqp_iterations=6, initial_trust_radius=2.))
+    solver([0., 0.], [0.])
+    assert solver([1., 0.], [0.], diagnostics=True).diagnostics.transition_reason[0] == "warm-start"
+    result = solver([1., 0.], [1.], diagnostics=True)
+    assert result.diagnostics.transition_reason[0] != "warm-start"
+    numpy.testing.assert_allclose(result.x, [1., 1.], atol=1e-8)

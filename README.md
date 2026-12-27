@@ -104,9 +104,10 @@ steps preserve the radius. Rejection multiplies it by `trust_shrink`.
 Only accepted feasibility steps add the previous point to the filter,
 discarding entries it dominates. The initial filter is empty.
 The native solver keeps the lowest-cost feasible point seen among the
-box-projected initial guess and accepted iterates. It returns the terminal
-point if feasible, otherwise the retained point. If none qualified, it
-returns the least-violating point with `feasible=False`. Feasibility uses
+box-projected initial guess and accepted iterates. It always returns that
+point, breaking cost ties by lower violation. If none qualified, it returns
+the least-violating point, breaking ties by lower cost, with `feasible=False`.
+Feasibility uses
 the equality infinity norm and `feasibility_tolerance` (default 1e-8).
 This selection does not change the search or the diagnostic history.
 
@@ -120,6 +121,15 @@ The initial guess is projected onto the box. Bound crossings never reach the
 filter: blocking bounds update the working set while the iterate, trust radius,
 and filter remain unchanged. Bounds with invalid multipliers are removed in the
 same transition-only fashion.
+
+Each solver instance remembers reached, nonfixed bounds of its last feasible
+incumbent. On the next call, only matching contacts at the projected start
+are eligible. The first iteration checks independence using its usual factors.
+Admitting bounds consumes that iteration (`warm-start`), otherwise normal
+discovery proceeds immediately. Single-iteration solves skip seeding. An
+infeasible return clears the cache. Standalone C callers must initialize
+`BoopWorkspace workspace = {0};` before first use. Use separate workspaces
+for independent sequences.
 
 The outer SQP and inner CG iteration counts are fixed. Numerical zero checks
 inside linear algebra prevent undefined divisions but are not optimization
@@ -209,8 +219,15 @@ Objective multiplier releases require a reached, stationary, equality-feasible
 face, controlled by `active_set_feasibility_tolerance`. Above
 `restoration_tolerance`, iterations on active working faces use the normal
 step to repair feasibility. If that repair exceeds the trust radius, its
-multipliers can release obstructing reached bounds. A repair that fits keeps
-its working face, avoiding release/reactivation cycles. These iterations
+multipliers can release obstructing reached bounds. If a repair fits the
+radius but an effectively zero box fraction prevents movement and no blocker
+can be added, the same multipliers may release one reached, nonfixed bound.
+This transition preserves the radius and defers the normal-only repair to
+the next iteration. Without a suitable release, ordinary trial handling applies.
+Diagnostics include `blocking_variable` (first tied index or -1),
+`blocking_fraction` (one if unrestricted) and `transition_reason` (`none`,
+`warm-start`, `activate`, `objective-release`, `restoration-release`, `blocked-release` or
+`rejection-cleanup`). These iterations
 share the same SQP budget. Second-order corrections are shortened at box
 boundaries before evaluation instead of being discarded for crossing them.
 
