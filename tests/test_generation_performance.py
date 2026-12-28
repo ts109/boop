@@ -57,3 +57,16 @@ def test_sharing_modes_compile_and_solve(tmp_path: Path, share: bool) -> None:
     nlp = NonlinearProgram(x=(x, y), f=(x-1)**2 + (y+2)**2)
     solver = create_compiled_solver(nlp, cache_directory=tmp_path, share_subexpressions=share)
     numpy.testing.assert_allclose(solver([4, -5]), [1, -2], atol=1e-9)
+
+
+def test_half_powers_share_reciprocal_across_products() -> None:
+    """Keep the inverse square root shared in the gradient and Hessian."""
+    x, y, z = sympy.symbols("x y z")
+    nlp = NonlinearProgram(x=(x, y, z), f=(y + z) * sympy.sqrt(x) + x**2)
+    source = generate_c_solver(nlp).sources["boop_problem.c"]
+    assert "pow(" not in source
+    assert source.count("sqrt(") == 1
+    assert source.count("((1) /") == 1
+    for line in source.splitlines():
+        if "const double temporary_" in line:
+            assert source.count(line.split()[2]) > 1

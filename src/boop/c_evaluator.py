@@ -1,5 +1,8 @@
 """Emit the problem-specific C evaluator from symbolic expressions."""
 
+from collections.abc import Callable
+from functools import cache
+
 import sympy
 from sympy.printing.c import C99CodePrinter
 
@@ -17,7 +20,12 @@ def emit_evaluator(program: GeneratedProgram, *, share_subexpressions: bool = Tr
         for target, expression in zip(_evaluator_targets(program), _flatten_evaluator(program), strict=True)
         if expression != 0 or not target.startswith(("model->hessian[", "model->jacobian["))
     ]
-    expressions = [expression for _, expression in assignments]
+
+    @cache
+    def lower(node: sympy.Basic) -> sympy.Basic:
+        return _lower_power(_rebuild(node, lower))
+
+    assignments = [(target, lower(expression)) for target, expression in assignments]
     printer = _Printer()
     printer.references = dict(zip((*nlp.x, *nlp.parameters), map(str, (*variables, *parameters)), strict=True))
     printer.lut_indices = {table.identity: index for index, table in enumerate(nlp.luts)}
@@ -31,14 +39,54 @@ def emit_evaluator(program: GeneratedProgram, *, share_subexpressions: bool = Tr
     lines.extend(f"  const double {symbol} = x[{index}];" for index, symbol in enumerate(variables))
     lines.extend(f"  const double {symbol} = parameters[{index}];" for index, symbol in enumerate(parameters))
     if share_subexpressions:
-        for index, expression in enumerate(_shared_subexpressions(expressions)):
-            name = f"temporary_{index}"
-            lines.append(f"  const double {name} = {printer.doprint(expression)};")
-            printer.references[expression] = name
+        shared = _shared_subexpressions([expr for _, expr in assignments])
+        symbols = {expr: sympy.Dummy(f"temporary_{i}") for i, expr in enumerate(shared)}
+        printer.references.update({symbol: symbol.name for symbol in symbols.values()})
+
+        @cache
+        def substitute(node: sympy.Basic) -> sympy.Basic:
+            return symbols[node] if node in symbols else _rebuild(node, substitute)
+
+        for expr, symbol in symbols.items():
+            value = _rebuild(expr, substitute)
+            lines.append(f"  const double {symbol.name} = {printer.doprint(value)};")
+        assignments = [(target, substitute(expr)) for target, expr in assignments]
     lines.extend(f"  {target} = {printer.doprint(expression)};" for target, expression in assignments)
     lines.extend(_finite_checks())
     lines.extend(("  return BOOP_OK;", "}"))
     return "\n".join(lines)
+
+
+def _rebuild(node: sympy.Basic, visit: Callable[[sympy.Basic], sympy.Basic]) -> sympy.Basic:
+    """Preserve operation order and prevent SymPy from folding powers back together."""
+    args = tuple(map(visit, node.args))
+    if args == node.args:
+        return node
+    if isinstance(node, sympy.Expr):
+        return node.func(*args, evaluate=False)
+    return node.func(*args)
+
+
+def _lower_power(node: sympy.Basic) -> sympy.Basic:
+    if not node.is_Pow:
+        return node
+    x, exponent = node.args
+    if exponent == 2:
+        return _Product(x, x)
+    if exponent == 3 * sympy.S.Half:
+        return _Product(x, sympy.sqrt(x))
+    if exponent in (-sympy.S.Half, -3 * sympy.S.Half):
+        inverse = _Quotient(sympy.S.One, sympy.sqrt(x))
+        return inverse if exponent == -sympy.S.Half else _Quotient(inverse, x)
+    return node
+
+
+class _Product(sympy.Function):
+    """Keep multiplication explicit through C printing."""
+
+
+class _Quotient(sympy.Function):
+    """Keep division explicit through C printing."""
 
 
 def _shared_subexpressions(expressions: list[sympy.Expr]) -> list[sympy.Expr]:
@@ -115,6 +163,14 @@ class _Printer(C99CodePrinter):
         if reference is not None:
             return reference
         return super()._print(expression, **kwargs)
+
+    def _print__Product(self, expression: _Product) -> str:  # noqa: N802
+        a, b = map(self._print, expression.args)
+        return f"(({a}) * ({b}))"
+
+    def _print__Quotient(self, expression: _Quotient) -> str:  # noqa: N802
+        a, b = map(self._print, expression.args)
+        return f"(({a}) / ({b}))"
 
     def _print_LUTCall(self, expression: LUTCall) -> str:  # noqa: N802
         identity, dx, dy, *queries = expression.args
